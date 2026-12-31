@@ -1,8 +1,11 @@
 //! In-place ReFS block cloning; the Windows FSCTL copies data, it does NOT compare it.
 //! All decisions that can affect file contents use the same two handles as the FSCTL.
 
+use std::collections::{BTreeMap, HashMap};
+use std::collections::hash_map::DefaultHasher;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::hash::{Hash, Hasher};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::mem::{size_of, size_of_val, zeroed};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
@@ -12,7 +15,8 @@ use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED, FILETIME,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FileIdInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW, SetFileTime,
+    FileIdInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+    SetFileTime, FILE_NAME_OPENED, VOLUME_NAME_GUID,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_ID_INFO, FILE_SHARE_READ,
 };
@@ -24,7 +28,7 @@ use windows_sys::Win32::System::Ioctl::{
 use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_BLOCK_REFCOUNTING;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
-use crate::{FileId, FileLen, PathAndMetadata};
+use crate::{FileGroup, FileId, FileInfo, FileLen, Path, PathAndMetadata};
 
 const MAX_REQUEST: u64 = 1 << 30; // Well below ReFS's strict <4 GiB limit.
 
@@ -36,13 +40,13 @@ fn unsupported(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, msg)
 }
 
-fn checked_file(path: &PathAndMetadata) -> io::Result<(File, FileId, u64)> {
+fn checked_handle(path: &Path, expected_id: FileId, expected_len: u64, writable: bool) -> io::Result<(File, FileId, u64)> {
     let f = OpenOptions::new()
         .read(true)
-        .write(true) // FlushFileBuffers requires write access, including on the source.
+        .write(writable)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path.path.to_path_buf())?;
+        .open(path.to_path_buf())?;
     let m = f.metadata()?;
     if !m.is_file()
         || m.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SPARSE_FILE) != 0
@@ -67,10 +71,14 @@ fn checked_file(path: &PathAndMetadata) -> io::Result<(File, FileId, u64)> {
         device: info.VolumeSerialNumber,
         inode: u128::from_be_bytes(info.FileId.Identifier),
     };
-    if id != path.metadata.file_id() || m.len() != path.metadata.len().0 {
+    if id != expected_id || m.len() != expected_len {
         return Err(invalid("file identity or length changed before execution"));
     }
     Ok((f, id, m.len()))
+}
+
+fn checked_file(path: &PathAndMetadata) -> io::Result<(File, FileId, u64)> {
+    checked_handle(&path.path, path.metadata.file_id(), path.metadata.len().0, true)
 }
 
 fn check_volume(f: &File) -> io::Result<()> {
@@ -308,4 +316,198 @@ pub(crate) fn reflink(src: &PathAndMetadata, dst: &PathAndMetadata) -> io::Resul
         )
     })?;
     Ok(FileLen(done))
+}
+
+// A refcount of 2 proves *someone* shares the cluster, not which file.
+// Coordinates are comparable only in the same mounted volume. File IDs use a
+// volume serial, which can be duplicated by imaging a disk; require its GUID too.
+fn volume_guid(f: &File) -> Option<uuid::Uuid> {
+    let mut buf = vec![0u16; 384];
+    loop {
+        let n = unsafe {
+            GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32,
+                                      VOLUME_NAME_GUID | FILE_NAME_OPENED)
+        } as usize;
+        if n == 0 || n > 32768 { return None; }
+        if n >= buf.len() {
+            if n == buf.len() { return None; }
+            buf.resize(n, 0);
+            continue;
+        }
+        let name = String::from_utf16_lossy(&buf[..n]);
+        let (guid, _) = name.strip_prefix(r"\\?\Volume{")?.split_once("}\\")?;
+        return uuid::Uuid::parse_str(guid).ok();
+    }
+}
+
+// Never rehash across confirmed distinct physical volumes in this mode. In
+// particular, two cloned disks can have identical serial numbers AND FileIds.
+// If a GUID is unknown for any member of a size/serial group, keep all its
+// candidates together in the ordinary (no layout suppression) fallback.
+pub(crate) fn volume_buckets(
+    groups: Vec<FileGroup<FileInfo>>,
+) -> Vec<(bool, Vec<FileGroup<FileInfo>>)> {
+    let mut batches: BTreeMap<(u64, Option<uuid::Uuid>), Vec<FileGroup<FileInfo>>> = BTreeMap::new();
+    for g in groups {
+        for g in g.partition_by_key(|f| f.id.device) {
+            if g.files.len() < 2 { continue; }
+            let serial = g.files[0].id.device;
+            let guids: Option<Vec<_>> = g.files.iter().map(|f| {
+                let (handle, _, _) = checked_handle(&f.path, f.id, f.len.0, false).ok()?;
+                volume_guid(&handle)
+            }).collect();
+            if let Some(guids) = guids {
+                let mut by_guid: BTreeMap<uuid::Uuid, Vec<FileInfo>> = BTreeMap::new();
+                for (guid, f) in guids.into_iter().zip(g.files) {
+                    by_guid.entry(guid).or_default().push(f);
+                }
+                for (guid, files) in by_guid {
+                    if files.len() >= 2 {
+                        batches.entry((serial, Some(guid))).or_default().push(FileGroup {
+                            file_len: g.file_len, file_hash: g.file_hash.clone(), files
+                        });
+                    }
+                }
+            } else {
+                batches.entry((serial, None)).or_default().push(g);
+            }
+        }
+    }
+    batches.into_iter().map(|((_, guid), groups)| (guid.is_some(), groups)).collect()
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct Layout {
+    volume: uuid::Uuid,
+    serial: u64,
+    integrity: (u16, u32, u32, u64),
+    // Ordered (LCN, count) pairs. VCN starts at zero and is implicit, with no gaps.
+    runs: Vec<(u64, u64)>,
+    tail: Vec<u8>,
+}
+
+fn layout(f: &mut File, info: &FileInfo) -> Option<Layout> {
+    check_volume(f).ok()?;
+    // Cheap negative path: ordinary independently allocated files usually stop here.
+    extent_at(f, 0).ok()??.shared_lcn_at(0)?;
+    let integrity = integrity(f).ok()?;
+    let cluster = integrity.3;
+    // Limit the possible tail allocation; unknown cluster sizes use normal hashing.
+    if !matches!(cluster, 4096 | 65536) { return None; }
+    let len = info.len.0;
+    let total = len / cluster;
+    if total == 0 || len > i64::MAX as u64 { return None; }
+    let volume = volume_guid(f)?;
+    let mut pos = 0;
+    let mut runs = Vec::new();
+    // Bound memory and FSCTL calls per file on pathological fragmentation.
+    for _ in 0..4096 {
+        let e = extent_at(f, pos).ok()??;
+        let lcn = e.shared_lcn_at(pos)?;
+        let end = total.min(e.end);
+        crate::shared_runs::append(&mut runs, lcn, end.checked_sub(pos)?)?;
+        pos = end;
+        if pos == total { break; }
+    }
+    if pos != total { return None; }
+    let mut tail = vec![0; (len % cluster) as usize];
+    if !tail.is_empty() {
+        f.seek(SeekFrom::Start(total * cluster)).ok()?;
+        f.read_exact(&mut tail).ok()?;
+    }
+    Some(Layout { volume, serial: info.id.device, integrity, runs, tail })
+}
+
+fn candidate_key(info: &FileInfo) -> Option<u64> {
+    let (mut f, _, _) = checked_handle(&info.path, info.id, info.len.0, false).ok()?;
+    let layout = layout(&mut f, info)?;
+    let mut hasher = DefaultHasher::new();
+    layout.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+// The cheap signature is ONLY a lookup hint. Pin both distinct files against
+// concurrent writes/deletes, flush potential pending COW writes, then compare
+// the complete normalized maps and actual tail bytes again. No stored LCN,
+// fingerprint, timestamp or probabilistic hash authorizes suppressing a path.
+fn same_shared_data(a: &FileInfo, b: &FileInfo) -> bool {
+    fn check(a: &FileInfo, b: &FileInfo) -> Option<bool> {
+        if a.id == b.id || a.id.device != b.id.device || a.len != b.len { return None; }
+        let (mut fa, _, _) = checked_handle(&a.path, a.id, a.len.0, true).ok()?;
+        let (mut fb, _, _) = checked_handle(&b.path, b.id, b.len.0, true).ok()?;
+        fa.sync_all().ok()?;
+        fb.sync_all().ok()?;
+        Some(layout(&mut fa, a)? == layout(&mut fb, b)?)
+    }
+    check(a, b) == Some(true)
+}
+
+#[derive(Default)]
+pub(crate) struct SharedAliases {
+    by_representative: HashMap<Path, Vec<FileInfo>>,
+}
+
+impl SharedAliases {
+    pub(crate) fn fold(&mut self, groups: &mut [FileGroup<FileInfo>]) -> usize {
+        let mut folded = 0;
+        for g in groups {
+            let mut index: HashMap<u64, usize> = HashMap::new();
+            let mut representatives = Vec::new();
+            g.files.sort_by(|a, b| a.path.cmp(&b.path));
+            for f in g.files.drain(..) {
+                if let Some(key) = candidate_key(&f) {
+                    if let Some(&i) = index.get(&key) {
+                        let rep: &FileInfo = &representatives[i];
+                        if same_shared_data(rep, &f) {
+                            self.by_representative.entry(rep.path.clone()).or_default().push(f);
+                            folded += 1;
+                            continue;
+                        }
+                    }
+                    // A false match, failed verification or stale representative never
+                    // drops a path. Replace the hint and let ordinary hashing decide.
+                    index.insert(key, representatives.len());
+                }
+                representatives.push(f);
+            }
+            g.files = representatives;
+        }
+        folded
+    }
+
+    // This mode produces *work lists*, not an inventory of duplicate filenames.
+    // For each volume keep the largest known shared class as the source, even
+    // if an independent target sorts first alphabetically. Omit its aliases;
+    // restore EVERY member of any other target class so one dedupe pass merges
+    // both A/B and C/D, rather than moving C while leaving D stranded.
+    pub(crate) fn finish(&mut self, groups: &mut Vec<FileGroup<FileInfo>>) {
+        let mut output = Vec::new();
+        for g in groups.drain(..) {
+            let mut by_device: BTreeMap<u64, Vec<FileInfo>> = BTreeMap::new();
+            for f in g.files {
+                by_device.entry(f.id.device).or_default().push(f);
+            }
+            for (_, mut files) in by_device {
+                if files.len() < 2 { continue; }
+                // Stable tie-breaking uses the normal path order.
+                files.sort_by_key(|f| std::cmp::Reverse(
+                    self.by_representative.get(&f.path).map_or(0, Vec::len)
+                ));
+                let mut result = Vec::new();
+                for (i, f) in files.into_iter().enumerate() {
+                    let siblings = self.by_representative.remove(&f.path);
+                    result.push(f);
+                    if i != 0 {
+                        if let Some(siblings) = siblings { result.extend(siblings); }
+                    }
+                }
+                let out = FileGroup { file_hash: g.file_hash.clone(), file_len: g.file_len, files: result };
+                // A pair of hard-linked names isn't a separate copy.
+                if out.files.iter().any(|f| f.id != out.files[0].id) {
+                    output.push(out);
+                }
+            }
+        }
+        *groups = output;
+    }
 }

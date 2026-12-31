@@ -24,6 +24,8 @@ mod regex;
 mod rlimit;
 mod selector;
 mod semaphore;
+#[cfg(any(windows, test))]
+mod shared_runs;
 mod transform;
 mod util;
 mod walk;

@@ -1153,6 +1153,19 @@ fn group_by_contents(
     groups
 }
 
+fn hash_size_groups(ctx: &GroupCtx<'_>, mut groups: Vec<FileGroup<FileInfo>>) -> Vec<FileGroup<FileInfo>> {
+    update_file_locations(ctx, &mut groups);
+    let prefix_len = ctx.config.max_prefix_size
+        .unwrap_or_else(|| prefix_len(&ctx.devices, flat_iter(&groups)));
+    let prefix_groups = group_by_prefix(ctx, prefix_len, groups);
+    let suffix_groups = group_by_suffix(ctx, prefix_groups);
+    if !ctx.config.skip_content_hash {
+        group_by_contents(ctx, prefix_len, suffix_groups)
+    } else {
+        suffix_groups
+    }
+}
+
 /// Groups identical files together by 128-bit hash of their contents.
 /// Depending on filtering settings, can find unique, duplicate, over- or under-replicated files.
 ///
@@ -1220,7 +1233,10 @@ fn group_by_contents(
 /// ```
 pub fn group_files(config: &GroupConfig, log: &dyn Log) -> Result<Vec<FileGroup<FileInfo>>, Error> {
     let spinner = log.progress_bar("Initializing", ProgressBarLength::Unknown);
+    config.validate_skip_shared().map_err(Error::new)?;
     let ctx = GroupCtx::new(config, log)?;
+    #[cfg(windows)]
+    let mut shared = crate::reflink::SharedAliases::default();
 
     drop(spinner);
     let matching_files = scan_files(&ctx);
@@ -1234,25 +1250,42 @@ pub fn group_files(config: &GroupConfig, log: &dyn Log) -> Result<Vec<FileGroup<
         }
         _ => {
             let size_groups = group_by_size(&ctx, matching_files);
-            let mut size_groups_pruned = remove_same_files(&ctx, size_groups);
-            update_file_locations(&ctx, &mut size_groups_pruned);
-            let prefix_len = ctx
-                .config
-                .max_prefix_size
-                .unwrap_or_else(|| prefix_len(&ctx.devices, flat_iter(&size_groups_pruned)));
-            let prefix_groups = group_by_prefix(&ctx, prefix_len, size_groups_pruned);
-            let suffix_groups = group_by_suffix(&ctx, prefix_groups);
-            if !ctx.config.skip_content_hash {
-                group_by_contents(&ctx, prefix_len, suffix_groups)
+            let size_groups_pruned = remove_same_files(&ctx, size_groups);
+            #[cfg(windows)]
+            let hashed = if config.skip_shared {
+                let mut buckets = crate::reflink::volume_buckets(size_groups_pruned);
+                let mut folded = 0;
+                let mut candidates = 0usize;
+                for (can_fold, batch) in &mut buckets {
+                    if *can_fold {
+                        folded += shared.fold(batch);
+                    }
+                    batch.retain(|g| g.matches(&ctx.group_filter));
+                    candidates += file_count(&*batch);
+                }
+                ctx.log.info(format!(
+                    "ReFS layout: folded {folded} shared paths before hashing; {candidates} hash candidates"
+                ));
+                buckets.into_iter()
+                    .filter(|(_, batch)| !batch.is_empty())
+                    .flat_map(|(_, batch)| hash_size_groups(&ctx, batch))
+                    .collect()
             } else {
-                suffix_groups
-            }
+                hash_size_groups(&ctx, size_groups_pruned)
+            };
+            #[cfg(not(windows))]
+            let hashed = hash_size_groups(&ctx, size_groups_pruned);
+            hashed
         }
     };
     groups.par_sort_by_key(|g| Reverse((g.file_len, g.file_hash.u128_prefix())));
     groups
         .par_iter_mut()
         .for_each(|g| g.sort_by_path(&ctx.group_filter.root_paths));
+    #[cfg(windows)]
+    if config.skip_shared {
+        shared.finish(&mut groups);
+    }
     Ok(groups)
 }
 

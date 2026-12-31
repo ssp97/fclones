@@ -102,6 +102,38 @@ If a later range fails, earlier verified ranges can already be shared, without c
 logical contents. Where ReFS exposes extent maps, already-shared ranges are skipped.
 The byte count is logical bytes submitted, **not** guaranteed physical space reclaimed.
 
+#### Skip already shared files while scanning ReFS
+
+Use **`fclones group --skip-shared --min 10MiB R:\archive -o "%TEMP%\dupes.txt"`** in
+cmd.exe when preparing a work list specifically for `dedupe`. Consume it with the
+same dry-run and input redirection shown above. Without this flag normal reports
+still list every matching logical file. Names are still enumerated; this saves
+file *content reads*, not directory traversal.
+
+Before prefix, suffix or full hashing, this mode identifies equal-sized files on the
+same local ReFS volume whose complete cloneable ranges map to the same physical
+clusters. A matching refcount alone is not proof. It normalizes extent splits and
+compares actual bytes in the last partial cluster. Candidate mapping fingerprints
+are rechecked exactly with both file handles protected against writers; sparse,
+busy, read-only, unsupported, subcluster or excessively fragmented files fall back
+to normal grouping. The scan never calls the clone FSCTL. The final dedupe operation
+still flushes, checks both handles and compares file contents before changing any
+mapping. A report, like an ordinary scan, is not a snapshot of an active filesystem.
+
+Only one representative per verified shared class goes through data hashing. If
+A/B already share all full clusters and C is a new duplicate, the report keeps A
+as the source and lists C as the target; if only A/B exist, no work is reported.
+When two separate classes A/B and C/D must be merged, the report restores *both*
+members of the target class, so one execution converges. Cross-volume pairs are
+not actionable and are not reported. Unsupported local volumes still get ordinary
+same-volume grouping, not an implicit copy fallback. The log counts candidates
+before hashing, not bytes freed.
+
+These reduced reports (default text or JSON) are for Windows `dedupe` only.
+Do not use them as duplicate inventories. Use a normal report for remove/link/move,
+selection by keep/drop/priority/isolation, custom replica counts, transformed or
+under-replicated searches.
+
 Some optimisations are not available on platforms other than Linux:
   - ordering of file accesses by physical placement
   - page-cache drop-behind

@@ -328,6 +328,11 @@ pub struct GroupConfig {
     #[arg(long)]
     pub skip_content_hash: bool,
 
+    /// Make a dedupe-only report, folding already block-cloned files before hashing.
+    /// Windows ReFS only; files without a provable shared layout are scanned normally.
+    #[arg(long)]
+    pub skip_shared: bool,
+
     /// Enable caching of file hashes.
     ///
     /// Caching can significantly speed up subsequent runs of `fclones group` by avoiding
@@ -374,7 +379,24 @@ pub struct GroupConfig {
 }
 
 impl GroupConfig {
+    pub(crate) fn validate_skip_shared(&self) -> Result<(), String> {
+        if !self.skip_shared {
+            return Ok(());
+        }
+        if !cfg!(windows) {
+            return Err("--skip-shared requires Windows (ReFS block cloning)".into());
+        }
+        if self.rf_over.unwrap_or(1) != 1 || self.rf_under.is_some() || self.unique
+            || self.transform.is_some() || self.isolate || self.match_links || self.skip_content_hash
+            || !matches!(self.format, OutputFormat::Default | OutputFormat::Json)
+        {
+            return Err("--skip-shared requires a plain duplicate search (--rf-over 1), full content checking, and default or JSON report output; it cannot be combined with --transform, --isolate or --match-links".into());
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), String> {
+        self.validate_skip_shared()?;
         if self.isolate && self.paths.len() <= self.rf_over() {
             return Err(format!(
                 "The --isolate flag requires that the number of input paths ({}) \

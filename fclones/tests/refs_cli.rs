@@ -309,3 +309,146 @@ fn refs_writable_view_readonly_source_and_three_replicas() {
     assert_eq!(first_extent(&a).0, first_extent(&b).0);
     assert_eq!(first_extent(&a).0, first_extent(&c).0);
 }
+
+fn scan(t: &TempDir, files: &[&Path], skip: bool) -> (PathBuf, Vec<Vec<String>>, String) {
+    let report = t.path().join("physical-report.json");
+    let mut cmd = Command::new(BIN);
+    cmd.args(["group", "-f", "json"]);
+    if skip { cmd.arg("--skip-shared"); }
+    let out = cmd.args(files).arg("-o").arg(&report).output().unwrap();
+    assert!(out.status.success(), "{}", logs(&out));
+    let data: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    let groups = data["groups"].as_array().unwrap().iter().map(|g| {
+        g["files"].as_array().unwrap().iter().map(|v| {
+            // JSON paths also use STFU escaping; compare only the last component.
+            v.as_str().unwrap().rsplit(['/', '\\']).next().unwrap().to_owned()
+        }).collect()
+    }).collect();
+    (report, groups, logs(&out))
+}
+
+fn consume(report: &Path, args: &[&str]) -> Output {
+    Command::new(BIN).args(args)
+        .stdin(Stdio::from(File::open(report).unwrap())).output().unwrap()
+}
+
+fn share(t: &TempDir, a: &Path, b: &Path) {
+    let report = group(t, a, b);
+    let run = consume(&report, &["dedupe"]);
+    assert!(run.status.success(), "{}", logs(&run));
+    assert_eq!(first_extent(a).0, first_extent(b).0);
+}
+
+#[test]
+#[ignore = "requires ReFS"]
+fn group_skip_shared_anchor_new_copy_and_action_guards() {
+    let t = refs_temp();
+    let a = t.path().join("中-01.bin");
+    let b = t.path().join("中-02.bin");
+    let c = t.path().join("000-new.bin");
+    let bytes = vec![0x51; 2 * 1024 * 1024 + 13];
+    for f in [&a, &b, &c] { fs::write(f, &bytes).unwrap(); old_mtime(f); }
+    share(&t, &a, &b);
+    let (_, pairs, log) = scan(&t, &[&a, &b], true);
+    assert!(pairs.is_empty(), "{pairs:?}");
+    assert!(log.contains("folded 1 shared paths before hashing; 0 hash candidates"), "{log}");
+    // The independent copy deliberately sorts first. It MUST be a target, not the source.
+    let (rep, work, log) = scan(&t, &[&c, &a, &b], true);
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].len(), 2);
+    assert!(work[0][0].starts_with('中'));
+    assert_eq!(work[0][1], "000-new.bin");
+    assert!(log.contains("folded 1 shared paths before hashing; 2 hash candidates"), "{log}");
+    for args in [&["remove", "--dry-run"][..], &["link", "--dry-run"], &["dedupe", "--priority", "top"]] {
+        let out = consume(&rep, args);
+        assert!(!out.status.success() && logs(&out).contains("--skip-shared"), "{}", logs(&out));
+    }
+    let run = consume(&rep, &["dedupe"]);
+    assert!(run.status.success(), "{}", logs(&run));
+    assert_eq!(first_extent(&a).0, first_extent(&b).0);
+    assert_eq!(first_extent(&a).0, first_extent(&c).0);
+    let (_, groups, log) = scan(&t, &[&c, &a, &b], true);
+    assert!(groups.is_empty() && log.contains("0 hash candidates"), "{log}");
+    let (_, groups, _) = scan(&t, &[&c, &a, &b], false);
+    assert_eq!(groups[0].len(), 3);
+}
+
+#[test]
+#[ignore = "requires ReFS"]
+fn group_skip_shared_two_existing_classes_converge_once() {
+    let t = refs_temp();
+    let files: Vec<_> = ["a.bin", "b.bin", "c.bin", "d.bin"].iter().map(|n| t.path().join(n)).collect();
+    for f in &files { fs::write(f, vec![0x51; 1024 * 1024]).unwrap(); old_mtime(f); }
+    share(&t, &files[0], &files[1]);
+    share(&t, &files[2], &files[3]);
+    assert_ne!(first_extent(&files[0]).0, first_extent(&files[2]).0);
+    let paths: Vec<_> = files.iter().map(|p| p.as_path()).collect();
+    let (rep, work, log) = scan(&t, &paths, true);
+    assert!(log.contains("folded 2 shared paths before hashing; 2 hash candidates"), "{log}");
+    assert_eq!(work[0].len(), 3); // 1 anchor + both members of the second class
+    let result = consume(&rep, &["dedupe"]);
+    assert!(result.status.success(), "{}", logs(&result));
+    for f in &files { assert_eq!(first_extent(f).0, first_extent(&files[0]).0); }
+    assert!(scan(&t, &paths, true).1.is_empty());
+}
+
+#[test]
+#[ignore = "requires ReFS"]
+fn group_skip_shared_mismatched_tail_and_partial_cow() {
+    let t = refs_temp();
+    let a = t.path().join("a.bin");
+    let b = t.path().join("b.bin");
+    let c = t.path().join("c.bin");
+    let bytes = vec![0x31; 512 * 1024 + 9];
+    for f in [&a, &b] { fs::write(f, &bytes).unwrap(); }
+    share(&t, &a, &b);
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() = 0xcd;
+    let mut file = OpenOptions::new().write(true).open(&b).unwrap();
+    file.seek(SeekFrom::End(-1)).unwrap(); file.write_all(&[0xcd]).unwrap();
+    file.sync_all().unwrap(); drop(file);
+    fs::write(&c, &changed).unwrap();
+    let (_, work, log) = scan(&t, &[&a, &b, &c], true);
+    assert!(log.contains("folded 0 shared paths"), "{log}");
+    assert_eq!(work, vec![vec!["b.bin".to_owned(), "c.bin".to_owned()]]);
+
+    // Restore equal bytes but break COW at a middle cluster. Head/tail/refcounts
+    // alone must not make these files disappear from the work list.
+    let mut file = OpenOptions::new().write(true).open(&b).unwrap();
+    file.seek(SeekFrom::End(-1)).unwrap(); file.write_all(&[0x31]).unwrap();
+    file.seek(SeekFrom::Start(128 * 1024)).unwrap(); file.write_all(&[0x67]).unwrap();
+    file.sync_all().unwrap();
+    file.seek(SeekFrom::Start(128 * 1024)).unwrap(); file.write_all(&[0x31]).unwrap();
+    file.sync_all().unwrap(); drop(file);
+    let (_, work, log) = scan(&t, &[&a, &b], true);
+    assert_eq!(work[0].len(), 2);
+    assert!(log.contains("folded 0 shared paths"), "{log}");
+}
+
+#[test]
+#[ignore = "requires NTFS and two fresh ReFS volumes"]
+fn group_skip_shared_volume_boundaries_and_fallback() {
+    let t = refs_temp();
+    let other = tempfile::tempdir_in(std::env::var_os("FCLONES_REFS_SECOND_DIR").unwrap()).unwrap();
+    let ntfs = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    for dir in [t.path(), other.path(), ntfs.path()] {
+        for n in ["left.bin", "right.bin"] {
+            let f = dir.join(n);
+            fs::write(&f, vec![0x55; 128 * 1024]).unwrap();
+            old_mtime(&f);
+            files.push(f);
+        }
+    }
+    share(&t, &files[0], &files[1]);
+    // The other ReFS disk and NTFS each contain unshared, independent copies.
+    let paths: Vec<_> = files.iter().map(|p| p.as_path()).collect();
+    let (_, work, log) = scan(&t, &paths, true);
+    assert_eq!(work.len(), 2, "{work:?} {log}");
+    assert!(work.iter().all(|g| g.len() == 2));
+    assert!(log.contains("folded 1 shared paths"), "{log}");
+    share(&t, &files[2], &files[3]);
+    let (_, work, log) = scan(&t, &paths[..4], true);
+    assert!(work.is_empty(), "{work:?} {log}");
+    assert!(log.contains("folded 2 shared paths"), "{log}");
+}

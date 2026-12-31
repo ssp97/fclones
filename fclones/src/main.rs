@@ -160,6 +160,18 @@ pub fn run_dedupe(op: DedupeOp, config: DedupeConfig, log: &dyn Log) -> Result<(
     let prev_command_config = get_command_config(&header)?;
 
     if let Command::Group(c) = &prev_command_config.command {
+        if c.skip_shared {
+            if !cfg!(windows) || op != DedupeOp::RefLink {
+                return Err(Error::from("a --skip-shared report may only be used by Windows dedupe"));
+            }
+            if !dedupe_config.priority.is_empty() || !dedupe_config.keep_name_patterns.is_empty()
+                || !dedupe_config.keep_path_patterns.is_empty() || !dedupe_config.name_patterns.is_empty()
+                || !dedupe_config.path_patterns.is_empty() || !dedupe_config.isolated_roots.is_empty()
+                || dedupe_config.match_links || dedupe_config.rf_over.unwrap_or(1) != 1
+            {
+                return Err(Error::from("a --skip-shared report fixes the source per volume; use a normal group report for priority, keep/drop, isolation or replication options"));
+            }
+        }
         // we cannot check size if a transformation was applied, because the transformation
         // may change the size of the data and the recorded data size
         // would not match the physical size of the file
