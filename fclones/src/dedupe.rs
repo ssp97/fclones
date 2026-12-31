@@ -327,9 +327,23 @@ impl FsCommand {
                 Ok(link.metadata.len())
             }
             FsCommand::RefLink { target, link } => {
-                let _ = Self::maybe_lock(&link.path, should_lock)?;
-                crate::reflink::reflink(target, link, log)?;
-                Ok(link.metadata.len())
+                #[cfg(windows)]
+                {
+                    // The native backend holds both handles through verification and FSCTLs.
+                    // Even --no-lock must never turn clone into an unchecked overwrite.
+                    crate::reflink::reflink(target, link).map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!("Failed to deduplicate {link} from {target}: {e}"),
+                        )
+                    })
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = Self::maybe_lock(&link.path, should_lock)?;
+                    crate::reflink::reflink(target, link, log)?;
+                    Ok(link.metadata.len())
+                }
             }
             FsCommand::Move {
                 source,
@@ -452,7 +466,11 @@ impl FsCommand {
                 result.push(format!("del {}", tmp.quote()));
             }
             FsCommand::RefLink { target, link, .. } => {
-                result.push(format!(":: deduplicate {} {}", link, target));
+                result.push(format!(
+                    ":: ReFS in-place block clone {} from {}",
+                    link.path.quote(),
+                    target.path.quote()
+                ));
             }
             FsCommand::Move {
                 source,
@@ -477,6 +495,7 @@ impl FsCommand {
 #[derive(Default)]
 pub struct DedupeResult {
     pub processed_count: u64,
+    pub failed_count: u64,
     pub reclaimed_space: FileLen,
 }
 
@@ -486,6 +505,7 @@ impl Add<DedupeResult> for DedupeResult {
     fn add(self, rhs: Self) -> Self::Output {
         DedupeResult {
             processed_count: self.processed_count + rhs.processed_count,
+            failed_count: self.failed_count + rhs.failed_count,
             reclaimed_space: self.reclaimed_space + rhs.reclaimed_space,
         }
     }
@@ -494,6 +514,7 @@ impl Add<DedupeResult> for DedupeResult {
 impl AddAssign for DedupeResult {
     fn add_assign(&mut self, rhs: Self) {
         self.processed_count += rhs.processed_count;
+        self.failed_count += rhs.failed_count;
         self.reclaimed_space += rhs.reclaimed_space;
     }
 }
@@ -964,15 +985,19 @@ where
         .into_par_iter()
         .flat_map(|(_, cmd_vec)| cmd_vec)
         .map(|cmd| cmd.execute(should_lock, log))
-        .inspect(|res| {
-            if let Err(e) = res {
+        .map(|res| match res {
+            Ok(len) => DedupeResult {
+                processed_count: 1,
+                reclaimed_space: len,
+                ..Default::default()
+            },
+            Err(e) => {
                 log.warn(e);
+                DedupeResult {
+                    failed_count: 1,
+                    ..Default::default()
+                }
             }
-        })
-        .filter_map(|res| res.ok())
-        .map(|len| DedupeResult {
-            processed_count: 1,
-            reclaimed_space: len,
         })
         .reduce(DedupeResult::default, |a, b| a + b)
 }
@@ -1071,6 +1096,7 @@ pub fn log_script(
         Ok(DedupeResult {
             processed_count,
             reclaimed_space,
+            failed_count: 0,
         })
     })
     .unwrap()

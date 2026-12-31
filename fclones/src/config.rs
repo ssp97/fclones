@@ -705,7 +705,7 @@ pub enum Command {
     /// This command cannot cross file system boundaries.
     /// Not all file systems support deduplication.
     /// Not all metadata is preserved on macOS.
-    /// Unsupported on Windows.
+    /// On Windows, files must reside on the same block-clone-capable ReFS volume.
     Dedupe {
         #[clap(flatten)]
         config: DedupeConfig,

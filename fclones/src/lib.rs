@@ -15,6 +15,10 @@ mod lock;
 mod path;
 mod pattern;
 mod phase;
+#[cfg(not(windows))]
+mod reflink;
+#[cfg(windows)]
+#[path = "reflink_windows.rs"]
 mod reflink;
 mod regex;
 mod rlimit;

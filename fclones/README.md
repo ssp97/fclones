@@ -75,7 +75,29 @@ on either SSD or HDD storage.
   - machine-readable formats: `CSV`, `JSON`
 
 ### Limitations
-Copy-on-write file data deduplication (reflink) is not supported on Windows. 
+On Windows, `dedupe` supports an existing pair of files on the **same ReFS volume** with
+[block cloning](https://learn.microsoft.com/en-us/windows-server/storage/refs/block-cloning).
+This is not a hard link or the Windows Server Data Deduplication role. The destination file
+is neither replaced nor truncated: its file ID, ACL, hard links and alternate data streams
+stay attached to it; subsequent writes to either file are independent.
+
+For example, in **cmd.exe** (keep the report outside the scanned tree):
+
+```bat
+fclones group R:\archive -o "%TEMP%\dupes.txt"
+fclones dedupe --dry-run < "%TEMP%\dupes.txt"
+fclones dedupe < "%TEMP%\dupes.txt"
+```
+
+The Windows backend denies concurrent writes/deletes on both files, verifies their current
+identities and compares all bytes before cloning. This protection applies even with
+`--no-lock`. Only complete allocation clusters are shared; the final partial cluster is
+left alone. Integrity settings must agree. Sparse files and reparse points are skipped with
+an error rather than materialized. There is no ordinary-copy or hard-link fallback. After
+a per-file execution error the other pairs are processed and the command exits nonzero.
+If a later range fails, earlier verified ranges can already be shared, without changing the
+logical contents. Where ReFS exposes extent maps, already-shared ranges are skipped.
+The byte count is logical bytes submitted, **not** guaranteed physical space reclaimed.
 
 Some optimisations are not available on platforms other than Linux:
   - ordering of file accesses by physical placement

@@ -217,6 +217,7 @@ pub fn run_dedupe(op: DedupeOp, config: DedupeConfig, log: &dyn Log) -> Result<(
         .map(|g| g.unwrap())
         .inspect(|_| progress.inc(1));
 
+    let windows_clone = cfg!(windows) && op == DedupeOp::RefLink;
     let upto = if op == DedupeOp::RefLink {
         // Can't be sure because any previous deduplications are not
         // visible without calling fs-specific tooling.
@@ -235,10 +236,23 @@ pub fn run_dedupe(op: DedupeOp, config: DedupeConfig, log: &dyn Log) -> Result<(
         ));
     } else {
         let result = run_script(script, !dedupe_config.no_lock, log);
-        log.info(format!(
-            "Processed {} files and reclaimed {}{} space",
-            result.processed_count, upto, result.reclaimed_space
-        ));
+        if windows_clone {
+            log.info(format!(
+                "Processed {} files; submitted {} logical bytes for block cloning (not physical savings)",
+                result.processed_count, result.reclaimed_space.0
+            ));
+            if result.failed_count != 0 {
+                return Err(Error::new(format!(
+                    "{} file operation(s) failed",
+                    result.failed_count
+                )));
+            }
+        } else {
+            log.info(format!(
+                "Processed {} files and reclaimed {}{} space",
+                result.processed_count, upto, result.reclaimed_space
+            ));
+        }
     };
     result.map_err(|e| Error::new(format!("Failed to read file list: {e}")))
 }
@@ -285,13 +299,7 @@ fn main() {
             config,
             soft: false,
         } => run_dedupe(DedupeOp::HardLink, config, &log),
-        Command::Dedupe { config, .. } => {
-            if cfg!(windows) {
-                log.err("Command \"dedupe\" is unsupported on Windows");
-                exit(1);
-            }
-            run_dedupe(DedupeOp::RefLink, config, &log)
-        }
+        Command::Dedupe { config, .. } => run_dedupe(DedupeOp::RefLink, config, &log),
         Command::Move { config, target } => {
             let target = fclones::Path::from(target);
             let target = Arc::new(fclones::Path::from(cwd)).resolve(target);

@@ -80,6 +80,7 @@ xattr = "1"
 [target.'cfg(windows)'.dependencies]
 winapi = "0.3"
 winapi-util = "0.1"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_SystemServices"] }
 
 [target.'cfg(not(any(target_os = "linux", target_os = "android")))'.dependencies]
 reflink = "0.1"
