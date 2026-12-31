@@ -17,7 +17,7 @@ try {
     $vol = $part | Format-Volume -FileSystem ReFS -AllocationUnitSize $Cluster -NewFileSystemLabel 'fclones-test' -Confirm:$false
     if ($vol.FileSystemType -ne 'ReFS' -or $vol.AllocationUnitSize -ne $Cluster) { throw 'Unexpected test volume' }
     $env:FCLONES_REFS_TEST_DIR = "$($vol.DriveLetter):\"
-    cargo test --locked -p fclones --test refs_cli -- --ignored --test-threads=1 --nocapture
+    cargo test --release --locked -p fclones --test refs_cli -- --ignored --test-threads=1 --nocapture
     if ($LASTEXITCODE -ne 0) { throw 'Windows CLI integration tests failed' }
 } finally {
     Remove-Item Env:\FCLONES_REFS_TEST_DIR -ErrorAction SilentlyContinue

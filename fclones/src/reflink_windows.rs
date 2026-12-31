@@ -36,10 +36,10 @@ fn unsupported(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, msg)
 }
 
-fn checked_file(path: &PathAndMetadata, writable: bool) -> io::Result<(File, FileId, u64)> {
+fn checked_file(path: &PathAndMetadata) -> io::Result<(File, FileId, u64)> {
     let f = OpenOptions::new()
         .read(true)
-        .write(writable)
+        .write(true) // FlushFileBuffers requires write access, including on the source.
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path.path.to_path_buf())?;
@@ -236,8 +236,8 @@ fn clone_range(src: &File, dst: &File, pos: u64, bytes: u64) -> io::Result<()> {
 }
 
 pub(crate) fn reflink(src: &PathAndMetadata, dst: &PathAndMetadata) -> io::Result<FileLen> {
-    let (a, aid, len) = checked_file(src, false)?;
-    let (b, bid, blen) = checked_file(dst, true)?;
+    let (a, aid, len) = checked_file(src)?;
+    let (b, bid, blen) = checked_file(dst)?;
     if aid == bid || aid.device != bid.device || len != blen || len > i64::MAX as u64 {
         return Err(invalid(
             "requires distinct, equally sized files on the same volume",
@@ -266,6 +266,13 @@ pub(crate) fn reflink(src: &PathAndMetadata, dst: &PathAndMetadata) -> io::Resul
     if unsafe { SetFileTime(b.as_raw_handle(), null(), &keep, &keep) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    // ReFS clone is a disk mapping operation. Do not clone a cached, not-yet-durable
+    // source (see git-lfs/git-lfs#6312). Both protected handles remain open from
+    // these barriers through comparison and every FSCTL. No read-only fallback.
+    a.sync_all()
+        .map_err(|e| io::Error::new(e.kind(), format!("could not flush the source: {e}")))?;
+    b.sync_all()
+        .map_err(|e| io::Error::new(e.kind(), format!("could not flush the destination: {e}")))?;
     compare(&a, &b, len)?; // Includes the non-cloned tail, under deny-write/delete sharing.
 
     let mut done = 0;

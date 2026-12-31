@@ -90,7 +90,10 @@ fclones dedupe < "%TEMP%\dupes.txt"
 ```
 
 The Windows backend denies concurrent writes/deletes on both files, verifies their current
-identities and compares all bytes before cloning. This protection applies even with
+identities, flushes both files and compares all bytes before cloning. Both files must be
+writable for the flush (their logical contents are not changed); a read-only source is
+reported rather than cloned without a durability barrier. Use this on quiescent files,
+not active VM disks or databases. This protection applies even with
 `--no-lock`. Only complete allocation clusters are shared; the final partial cluster is
 left alone. Integrity settings must agree. Sparse files and reparse points are skipped with
 an error rather than materialized. There is no ordinary-copy or hard-link fallback. After

@@ -235,3 +235,77 @@ fn ntfs_is_not_a_copy_fallback() {
     assert_eq!(fs::read(&a).unwrap(), data);
     assert_eq!(fs::read(&b).unwrap(), data);
 }
+
+#[test]
+#[ignore = "requires a disposable ReFS volume in FCLONES_REFS_TEST_DIR"]
+fn refs_writable_view_readonly_source_and_three_replicas() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE,
+    };
+    let t = refs_temp();
+    let a = t.path().join("source.bin");
+    let b = t.path().join("target.bin");
+    let c = t.path().join("third.bin");
+    let bytes = vec![0x67; 128 * 1024];
+    for f in [&a, &b, &c] {
+        fs::write(f, &bytes).unwrap();
+        old_mtime(f);
+    }
+    let report = group(&t, &a, &b);
+    let file = OpenOptions::new().read(true).write(true).open(&a).unwrap();
+    let mapping = unsafe {
+        CreateFileMappingW(
+            file.as_raw_handle(),
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            0,
+            std::ptr::null(),
+        )
+    };
+    assert!(!mapping.is_null());
+    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0) };
+    assert!(!view.Value.is_null());
+    drop(file);
+    unsafe {
+        CloseHandle(mapping);
+    }
+    let mapped = dedupe(&report, &["--no-lock"]);
+    unsafe {
+        UnmapViewOfFile(view);
+    }
+    assert!(
+        !mapped.status.success(),
+        "active writable view was not rejected: {}",
+        logs(&mapped)
+    );
+    assert_ne!(first_extent(&a).0, first_extent(&b).0);
+    let original = fs::metadata(&a).unwrap().permissions();
+    let mut ro = original.clone();
+    ro.set_readonly(true);
+    fs::set_permissions(&a, ro).unwrap();
+    let readonly = dedupe(&report, &[]);
+    fs::set_permissions(&a, original).unwrap();
+    assert!(!readonly.status.success(), "{}", logs(&readonly));
+    assert_ne!(first_extent(&a).0, first_extent(&b).0);
+    // Multiple targets reuse one source; deny-write source handles must not conflict
+    // with each other even on a multicore machine.
+    let multi = t.path().join("multi.txt");
+    let grouped = Command::new(BIN)
+        .arg("group")
+        .args([&a, &b, &c])
+        .arg("-o")
+        .arg(&multi)
+        .output()
+        .unwrap();
+    assert!(grouped.status.success(), "{}", logs(&grouped));
+    let run = dedupe(&multi, &[]);
+    assert!(
+        run.status.success() && logs(&run).contains("submitted 262144 logical bytes"),
+        "{}",
+        logs(&run)
+    );
+    assert_eq!(first_extent(&a).0, first_extent(&b).0);
+    assert_eq!(first_extent(&a).0, first_extent(&c).0);
+}

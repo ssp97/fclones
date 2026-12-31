@@ -15,7 +15,9 @@ use chrono::{DateTime, FixedOffset, Local};
 use priority_queue::PriorityQueue;
 use rand::distributions::Alphanumeric;
 use rand::Rng;
-use rayon::iter::{IntoParallelIterator, ParallelBridge, ParallelIterator};
+use rayon::iter::{
+    IndexedParallelIterator, IntoParallelIterator, ParallelBridge, ParallelIterator,
+};
 
 use crate::config::{DedupeConfig, Priority};
 use crate::device::DiskDevices;
@@ -983,7 +985,20 @@ where
 {
     script
         .into_par_iter()
-        .flat_map(|(_, cmd_vec)| cmd_vec)
+        .flat_map(|(_, cmd_vec)| {
+            // ReFS opens the retained source for flushing with deny-write sharing.
+            // Serialize clones within each group; distinct groups still run in parallel.
+            let batch = if cfg!(windows)
+                && cmd_vec
+                    .iter()
+                    .any(|c| matches!(c, FsCommand::RefLink { .. }))
+            {
+                cmd_vec.len()
+            } else {
+                1
+            };
+            cmd_vec.into_par_iter().with_min_len(batch)
+        })
         .map(|cmd| cmd.execute(should_lock, log))
         .map(|res| match res {
             Ok(len) => DedupeResult {
